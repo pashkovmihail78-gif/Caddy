@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="uk"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Caddy Діагностика</title>
+<style>
+:root{--bg:#10141a;--card:#1b222c;--fg:#e8edf3;--mut:#93a0b0;--acc:#3b9cff;--bad:#ff6b6b;--ok:#4cd08a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;padding:12px 16px 40px;max-width:720px;margin:auto}
+h1{font-size:20px;margin:4px 0 10px}h3{margin:0 0 8px;font-size:16px}
+.card{background:var(--card);border-radius:12px;padding:12px;margin:10px 0}
+button,select,input{font:inherit;border-radius:8px;border:1px solid #38465a;background:#253041;color:var(--fg);padding:10px 12px;margin:3px 0}
+button.p{background:var(--acc);border-color:var(--acc);color:#04121f;font-weight:600}button.d{border-color:var(--bad);color:var(--bad)}
+button:disabled{opacity:.4}.row{display:flex;gap:8px;flex-wrap:wrap}.mut{color:var(--mut);font-size:14px}
+.mod{display:block;width:100%;text-align:left}.mod.sel{border-color:var(--acc)}
+.vals{display:grid;grid-template-columns:1fr 1fr;gap:8px}.v{background:#121821;border-radius:8px;padding:8px}.v b{display:block;font-size:22px}
+#status{font-weight:600}.bad{color:var(--bad)}.ok{color:var(--ok)}
+pre{white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:220px;overflow:auto;margin:6px 0}
+input[type=number]{width:90px}
+</style></head><body>
+<h1>Caddy 2K · діагностика</h1>
+<div class="card">
+ <div id="status">Не підключено</div>
+ <div class="row">
+  <button class="p" id="bSerial">Bluetooth / USB</button>
+  <button class="p" id="bBle">Bluetooth LE</button>
+  <button id="bDemo">Демо без авто</button>
+ </div>
+ <label class="mut">Швидкість USB: <select id="baud"><option>38400</option><option>115200</option><option>9600</option></select></label>
+ <div class="mut" id="adapter"></div>
+</div>
+<div class="card">
+ <h3>1. Блоки керування (протокол VW TP 2.0)</h3>
+ <div class="row"><button id="bScan">Сканувати всі блоки</button><button id="bEngine">Тільки двигун</button><button class="d" id="bStop">Стоп</button></div>
+ <div id="mods"></div>
+</div>
+<div class="card" id="modCard" hidden>
+ <h3 id="modName"></h3><div class="mut" id="modIdent"></div>
+ <div class="row"><button id="bDtc">Прочитати помилки</button><button class="d" id="bClr">Стерти помилки</button></div>
+ <div id="dtcs"></div>
+ <h3 style="margin-top:14px">Групи вимірюваних величин</h3>
+ <div class="row">
+  <button id="bPrev">◀</button><input type="number" id="grp" value="1" min="1" max="255"><button id="bNext">▶</button>
+  <button class="p" id="bLive">Живі дані</button><button id="bAll">Усі групи 1–255</button>
+ </div>
+ <div class="vals" id="vals"></div><pre id="allOut" hidden></pre>
+</div>
+<div class="card">
+ <h3>2. Стандартний OBD-II (двигун, запасний режим)</h3>
+ <div class="row"><button id="bObd">Живі дані</button><button id="bObdDtc">Помилки</button><button class="d" id="bObdClr">Стерти</button></div>
+ <div id="obdDtc"></div><div class="vals" id="obdVals"></div>
+</div>
+<div class="card">
+ <h3>Звіт і журнал</h3>
+ <div class="row"><button id="bSave">Зберегти звіт</button></div>
+ <pre id="log"></pre>
+</div>
+<script src="app.js"></script>
+</body></html>
