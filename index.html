@@ -16,7 +16,7 @@ button:disabled{opacity:.4}.row{display:flex;gap:8px;flex-wrap:wrap}.mut{color:v
 pre{white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:220px;overflow:auto;margin:6px 0}
 input[type=number]{width:90px}
 </style></head><body>
-<h1>Caddy 2K · діагностика v4</h1>
+<h1>Caddy 2K · діагностика v5</h1>
 <div class="card">
  <div id="status">Не підключено</div>
  <div class="row">
@@ -36,22 +36,23 @@ input[type=number]{width:90px}
  <h3 id="modName"></h3><div class="mut" id="modIdent"></div>
  <div class="row"><button id="bDtc">Прочитати помилки</button><button class="d" id="bClr">Стерти помилки</button></div>
  <div id="dtcs"></div>
+ <div class="row" style="margin-top:12px"><button class="p" id="bCheck">▶ Перевірка двигуна (групи 1, 4, 13)</button><button class="d" id="bStop2">Стоп</button></div>
  <h3 style="margin-top:14px">Групи вимірюваних величин</h3>
  <div class="row">
   <button id="bPrev">◀</button><input type="number" id="grp" value="1" min="1" max="255"><button id="bNext">▶</button>
-  <button class="p" id="bLive">Живі дані</button><button id="bAll">Усі групи 1–255</button>
+  <button class="p" id="bLive">Живі дані цієї групи</button><button id="bAll">Усі групи 1–255</button>
  </div>
  <div class="vals" id="vals"></div><pre id="allOut" hidden></pre>
 </div>
-<div class="card">
- <h3>2. Стандартний OBD-II (двигун, запасний режим)</h3>
+<details class="card">
+ <summary>2. Стандартний OBD-II (ваш Caddy на нього не відповідає)</summary>
  <div class="row"><button id="bObd">Живі дані</button><button id="bObdDtc">Помилки</button><button class="d" id="bObdClr">Стерти</button></div>
  <div id="obdDtc"></div><div class="vals" id="obdVals"></div>
-</div>
+</details>
 <div class="card">
  <h3>Звіт і журнал</h3>
  <div class="row"><button id="bSave">Зберегти звіт</button></div>
  <pre id="log"></pre>
 </div>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body></html>

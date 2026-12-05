@@ -105,15 +105,22 @@ class Channel{
   }
   async request(data){
     const payload=[0,data.length,...data];
-    let got=[];
-    for(let i=0;i<payload.length;i+=7){
-      const last=i+7>=payload.length;
-      // 10 89: чекаємо рівно ACK і один кадр відповіді
-      got=await send([(last?0x10:0x20)|this.tx,...payload.slice(i,i+7)],data[0]===0x10?2:0);
-      this.tx=(this.tx+1)&15;
-    }
+    let got=[], resend=false, interim=false;
+    // 9x = блок ще не готовий прийняти запит: забрати його дані й повторити
+    const transmit=async()=>{
+      for(let i=0;i<payload.length;i+=7){
+        const last=i+7>=payload.length;
+        // 10 89: чекаємо рівно ACK і один кадр відповіді
+        got=await send([(last?0x10:0x20)|this.tx,...payload.slice(i,i+7)],data[0]===0x10?2:0);
+        const busy=got.find(f=>(f[0]>>4)===9);
+        if(busy){this.tx=busy[0]&15;resend=true;return}
+        this.tx=(this.tx+1)&15;
+      }
+      resend=false;
+    };
+    await transmit();
     let buf=[], need=null, idle=0;
-    const end=Date.now()+6000;
+    const end=Date.now()+12000;
     while(Date.now()<end){
       let ackDue=false,fresh=false;
       for(const f of got){
@@ -124,14 +131,14 @@ class Channel{
         if(seq!==this.rxSeq)continue;          // повтор кадру
         this.rxSeq=(seq+1)&15;idle=0;
         let d=f.slice(1);
-        if(need===null){need=((d[0]<<8)|d[1])&0x7FFF;d=d.slice(2)}
+        if(need===null){interim=!!(d[0]&0x80);need=((d[0]<<8)|d[1])&0x7FFF;d=d.slice(2)}
         buf.push(...d);
         if(op&1){                              // останній кадр повідомлення
           const msg=buf.slice(0,need);
           const pending=msg[0]===0x7F&&msg[2]===0x78;
           if(pending){buf=[];need=null;continue}
           got=await send([0xB0|this.rxSeq]);
-          const mine=msg[0]===data[0]+0x40||(msg[0]===0x7F&&msg[1]===data[0]);
+          const mine=!resend&&!interim&&(msg[0]===data[0]+0x40||(msg[0]===0x7F&&msg[1]===data[0]));
           if(mine){await this.drain(got);return msg}
           buf=[];need=null;ackDue=false;fresh=true;   // чуже (додаткове) повідомлення: пропустити
           break;
@@ -139,6 +146,7 @@ class Channel{
       }
       if(fresh)continue;
       if(ackDue)got=await send([0xB0|this.rxSeq]);
+      else if(resend&&idle>=2){idle=0;await transmit()}
       else{ if(++idle>8)break; got=await send([0xA3]) }
     }
     throw Error('Блок не відповів на запит');
@@ -193,7 +201,7 @@ function dtcName(code){
   if(code>=16384&&code<=17383)return s+' / P'+String(code-16384).padStart(4,'0');
   return s+(KNOWN[code]?' — '+KNOWN[code]:'');
 }
-function parseDtc(m){const out=[];for(let i=0;i<m[1];i++){const j=2+i*3;if(j+2>=m.length)break;out.push({code:(m[j]<<8)|m[j+1],st:m[j+2]})}return out}
+function parseDtc(m){const out=[];if(m.length<2+3*m[1])throw Error('Відповідь про помилки неповна');for(let i=0;i<m[1];i++){const j=2+i*3;out.push({code:(m[j]<<8)|m[j+1],st:m[j+2]})}return out}
 const readDtc=async ch=>parseDtc(await ch.kwp([0x18,0x02,0xFF,0x00]));
 const ascii=a=>String.fromCharCode(...a.filter(c=>c>=32&&c<127)).replace(/\s+/g,' ').trim();
 
@@ -230,8 +238,9 @@ async function scan(list){
       const info=dtc===null?'помилки не прочитано':'помилок: '+dtc.length;
       const b=el('button',`${name} · ${info}\n${ident}`,'mod');b.style.whiteSpace='pre-line';
       b.onclick=()=>{current={dest,name};document.querySelectorAll('.mod').forEach(x=>x.classList.remove('sel'));b.classList.add('sel');
-        $('modCard').hidden=false;$('modName').textContent=name;$('modIdent').textContent=ident;$('vals').replaceChildren();$('allOut').hidden=true;showDtc(dtc)};
+        $('modCard').hidden=false;$('modName').textContent=name;$('bCheck').hidden=dest!==1;$('modIdent').textContent=ident;$('vals').replaceChildren();$('allOut').hidden=true;showDtc(dtc)};
       $('mods').append(b);
+      if(dest===1){b.click();}
       note(`${name} ${ident} | ${info} ${(dtc||[]).map(d=>dtcName(d.code)).join('; ')}`);
     }catch(e){log(`! 0x${hex(dest)}: ${e.message}`)}
   }
@@ -255,6 +264,23 @@ async function live(){
     }
   });
   status('Зупинено');
+}
+async function check(){
+  const last={};
+  await withModule(current.dest,async ch=>{
+    while(!stop){
+      const items=[];
+      for(const g of [1,4,13]){
+        if(stop)break;
+        try{const v=parseGroup(await ch.kwp([0x21,g]));
+          items.push(...v.map((x,i)=>({...x,label:`Група ${g}, поле ${i+1}`})));
+          if(!last[g]||Date.now()-last[g]>3000){last[g]=Date.now();note(`${current.name} група ${g}: `+v.map(x=>x.v+' '+x.u+' ['+x.raw+']').join(' | '))}
+        }catch(e){if(!e.nrc)throw e;items.push({label:'Група '+g,v:'немає',u:''})}
+      }
+      cards($('vals'),items);status('Перевірка двигуна: групи 1, 4, 13. «Стоп» — зупинити.','ok');
+    }
+  });
+  status('Зупинено. Натисніть «Зберегти звіт».','ok');
 }
 async function allGroups(){
   const out=$('allOut');out.hidden=false;out.textContent='';
@@ -314,6 +340,8 @@ $('bStop').onclick=()=>{stop=true};
 $('bDtc').onclick=()=>task(()=>withModule(current.dest,async ch=>{const d=await readDtc(ch);showDtc(d);note(current.name+' помилки: '+(d.map(x=>dtcName(x.code)).join('; ')||'немає'));status('Готово','ok')}));
 $('bClr').onclick=()=>{if(confirm('Стерти помилки блока «'+current.name+'»? Спершу збережіть звіт.'))task(()=>withModule(current.dest,async ch=>{await ch.kwp([0x14,0xFF,0x00]);showDtc(await readDtc(ch));status('Стирання виконано','ok')}))};
 $('bLive').onclick=()=>task(live);
+$('bCheck').onclick=()=>task(check);
+$('bStop2').onclick=()=>{stop=true};
 $('bPrev').onclick=()=>{$('grp').value=Math.max(1,+$('grp').value-1)};
 $('bNext').onclick=()=>{$('grp').value=Math.min(255,+$('grp').value+1)};
 $('bAll').onclick=()=>task(allGroups);
@@ -343,7 +371,7 @@ function demoLink(out){
     return[0x7F,q[0],0x11];
   }
   // кадри відповіді; блок з 3 кадрів, далі чекає ACK
-  function pack(msg){const p=[0,msg.length,...msg],fr=[];for(let i=0,n=0;i<p.length;i+=7,n++){
+  function pack(msg,flag=0){const p=[flag,msg.length,...msg],fr=[];for(let i=0,n=0;i<p.length;i+=7,n++){
     const last=i+7>=p.length,op=last?1:(n%3===2?0:2);fr.push([(op<<4)|txSeq,...p.slice(i,i+7)]);txSeq=(txSeq+1)&15}return fr}
   function burst(){const o=[];while(queue.length){const f=queue.shift();o.push(line(0x300,f));if((f[0]>>4)<2)break}return o}
   // як на авто: якщо адаптер мовчить довше 100 мс, блок повторює кадр і закриває канал
@@ -372,12 +400,16 @@ function demoLink(out){
     }
     if(sh===0x200){dest=b[0];txSeq=0;queue=[];acc=[];late=[];expired=!count;const ok=line(0x200+dest,[0,0xD0,0,3,0x40,7,1]);return mods[dest]?(count?[ok]:Array(11).fill(ok)):['NO DATA']}
     if(expired)return['NO DATA'];
+    if(b[0]===0xA3&&late.length){queue=late;late=[];return[line(0x300,[0xA1,0x0F,0x8A,0xFF,0x4A,0xFF]),...burst()]}
     if(b[0]===0xA0||b[0]===0xA3)return[line(0x300,[0xA1,0x0F,0x8A,0xFF,0x4A,0xFF])];
     if(b[0]===0xA8)return[line(0x300,[0xA8])];
     if((b[0]>>4)===0xB)return queue.length?deadline(burst(),count):['NO DATA'];
     const op=b[0]>>4;acc.push(...b.slice(1));
     if(op!==1)return['NO DATA'];
-    const q=acc.slice(2,2+acc[1]);acc=[];queue=[...late,...pack(answer(q))];late=[];
+    const q=acc.slice(2,2+acc[1]);acc=[];
+    if(late.length)return[line(0x300,[0x90|(b[0]&15)])];
+    const early=q[0]===0x18&&dest===3?[...pack([0x58,1],0x80),...pack([0x58],0x80)]:[];
+    queue=[...early,...pack(answer(q))];
     if(q[0]===0x1A&&dest===3)queue.push(...pack([0x5A,0x9B,...str('EXTRA PART')]));
     if(q[0]===0x1A&&dest===0x1F)late=pack([0x5A]);
     return deadline([line(0x300,[0xB0|((b[0]+1)&15)]),...burst()],count);
