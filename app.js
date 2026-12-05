@@ -115,7 +115,7 @@ class Channel{
     let buf=[], need=null, idle=0;
     const end=Date.now()+6000;
     while(Date.now()<end){
-      let ackDue=false;
+      let ackDue=false,fresh=false;
       for(const f of got){
         const op=f[0]>>4, seq=f[0]&15;
         if(f[0]===0xA8)throw Error('Блок закрив канал');
@@ -131,13 +131,30 @@ class Channel{
           const pending=msg[0]===0x7F&&msg[2]===0x78;
           if(pending){buf=[];need=null;continue}
           got=await send([0xB0|this.rxSeq]);
-          return msg;
+          const mine=msg[0]===data[0]+0x40||(msg[0]===0x7F&&msg[1]===data[0]);
+          if(mine){await this.drain(got);return msg}
+          buf=[];need=null;ackDue=false;fresh=true;   // чуже (додаткове) повідомлення: пропустити
+          break;
         }
       }
+      if(fresh)continue;
       if(ackDue)got=await send([0xB0|this.rxSeq]);
       else{ if(++idle>8)break; got=await send([0xA3]) }
     }
     throw Error('Блок не відповів на запит');
+  }
+  // забрати зайві кадри, щоб не збився лічильник
+  async drain(got){
+    for(let n=0;n<10;n++){
+      let ack=false;
+      for(const f of got){
+        if((f[0]>>4)>3)continue;
+        if(!((f[0]>>4)&2))ack=true;
+        if((f[0]&15)===this.rxSeq)this.rxSeq=(this.rxSeq+1)&15;
+      }
+      if(!ack)return;
+      got=await send([0xB0|this.rxSeq]);
+    }
   }
   async kwp(data){
     const m=await this.request(data);
@@ -181,7 +198,7 @@ const readDtc=async ch=>parseDtc(await ch.kwp([0x18,0x02,0xFF,0x00]));
 const ascii=a=>String.fromCharCode(...a.filter(c=>c>=32&&c<127)).replace(/\s+/g,' ').trim();
 
 /* ---------- інтерфейс ---------- */
-const NAMES={0x01:'Двигун',0x02:'Коробка передач',0x03:'ABS / гальма',0x1F:'CAN-шлюз'};
+const NAMES={0x01:'Двигун',0x02:'Коробка передач',0x03:'ABS / гальма',0x05:'Подушки безпеки',0x07:'Панель приладів',0x09:'Електропідсилювач керма',0x14:'Імобілайзер',0x1F:'CAN-шлюз',0x20:'Бортова мережа',0x21:'Блок комфорту',0x22:'Двері водія',0x23:'Двері пасажира'};
 let current=null, stop=false, busy=false;
 async function task(fn){
   if(busy){status('Зачекайте або натисніть «Стоп»','bad');return}
@@ -225,11 +242,14 @@ function showDtc(list){
   $('dtcs').replaceChildren(...(list.length?list.map(d=>el('div',`${dtcName(d.code)} · статус 0x${hex(d.st)}`,'bad')):[el('div','Помилок немає','ok')]));
 }
 async function live(){
-  const seen=$('grp');
+  const seen=$('grp'), seenVals={};
   await withModule(current.dest,async ch=>{
     while(!stop){
       const g=Math.min(255,Math.max(1,+seen.value||1));
-      try{cards($('vals'),parseGroup(await ch.kwp([0x21,g])).map((x,i)=>({...x,label:`Група ${g}, поле ${i+1}`})));status('Живі дані. «Стоп» — зупинити.','ok')}
+      try{const values=parseGroup(await ch.kwp([0x21,g]));
+        const text=values.map(x=>x.v+' '+x.u+' ['+x.raw+']').join(' | ');
+        if(!seenVals[g]||Date.now()-seenVals[g]>3000){seenVals[g]=Date.now();note(`${current.name} група ${g}: ${text}`)}
+        cards($('vals'),values.map((x,i)=>({...x,label:`Група ${g}, поле ${i+1}`})));status('Живі дані. «Стоп» — зупинити.','ok')}
       catch(e){if(!e.nrc)throw e;$('vals').replaceChildren(el('div','Групи '+g+' немає','mut'))}
       await sleep(150);
     }
@@ -309,7 +329,7 @@ if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceW
 
 /* ---------- симулятор адаптера й авто (демо) ---------- */
 function demoLink(out){
-  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0,expired=false,st=200;
+  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0,expired=false,st=200,late=[];
   const mods={1:'DEMO ENGINE',3:'DEMO ABS',0x1F:'DEMO GATEWAY'};
   const line=(id,d)=>hex(id,3)+d.map(x=>hex(x)).join('');
   const str=s=>[...s].map(c=>c.charCodeAt(0));
@@ -350,14 +370,16 @@ function demoLink(out){
       const v={'0C':[0x0D,0x20],'05':[0x7E],'0F':[0x3C],'0D':[0],'04':[0x30],'0B':[0x65],'10':[0x07,0xD0]}[c.slice(2)];
       return v?['41'+c.slice(2)+v.map(x=>hex(x)).join('')]:['NO DATA'];
     }
-    if(sh===0x200){dest=b[0];txSeq=0;queue=[];acc=[];expired=!count;const ok=line(0x200+dest,[0,0xD0,0,3,0x40,7,1]);return mods[dest]?(count?[ok]:Array(11).fill(ok)):['NO DATA']}
+    if(sh===0x200){dest=b[0];txSeq=0;queue=[];acc=[];late=[];expired=!count;const ok=line(0x200+dest,[0,0xD0,0,3,0x40,7,1]);return mods[dest]?(count?[ok]:Array(11).fill(ok)):['NO DATA']}
     if(expired)return['NO DATA'];
     if(b[0]===0xA0||b[0]===0xA3)return[line(0x300,[0xA1,0x0F,0x8A,0xFF,0x4A,0xFF])];
     if(b[0]===0xA8)return[line(0x300,[0xA8])];
     if((b[0]>>4)===0xB)return queue.length?deadline(burst(),count):['NO DATA'];
     const op=b[0]>>4;acc.push(...b.slice(1));
     if(op!==1)return['NO DATA'];
-    const q=acc.slice(2,2+acc[1]);acc=[];queue=pack(answer(q));
+    const q=acc.slice(2,2+acc[1]);acc=[];queue=[...late,...pack(answer(q))];late=[];
+    if(q[0]===0x1A&&dest===3)queue.push(...pack([0x5A,0x9B,...str('EXTRA PART')]));
+    if(q[0]===0x1A&&dest===0x1F)late=pack([0x5A]);
     return deadline([line(0x300,[0xB0|((b[0]+1)&15)]),...burst()],count);
   }
   return{write:async s=>{const r=run(s.trim());setTimeout(()=>out(r.join('\r')+'\r\r>'),3)}};
