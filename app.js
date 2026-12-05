@@ -81,6 +81,11 @@ const frames=lines=>lines.filter(l=>/^[0-9A-F]{5,19}$/i.test(l)&&l.length%2===1)
 // параметри, тому без цієї цифри адаптер повертає керування запізно.
 let countOk=true;
 async function send(bytes,count){
+  const got=await rawSend(bytes,count);
+  if(got.some(f=>f.length===1&&f[0]===0xA3))got.push(...await rawSend([0xA1,0x0F,0xBF,0xFF,0x32,0xFF]));
+  return got;
+}
+async function rawSend(bytes,count){
   const c=bytes.map(b=>hex(b)).join('');
   if(count&&countOk){
     const r=await cmd(c+count);
@@ -185,7 +190,7 @@ const F={
  12:['Ом',(a,b)=>0.001*a*b],13:['мм',(a,b)=>(b-127)*0.001*a],14:['бар',(a,b)=>0.005*a*b],15:['мс',(a,b)=>0.01*a*b],
  18:['мбар',(a,b)=>0.04*a*b],19:['л',(a,b)=>0.01*a*b],20:['%',(a,b)=>a*(b-128)/128],21:['В',(a,b)=>0.001*a*b],22:['мс',(a,b)=>0.001*a*b],
  23:['%',(a,b)=>a*b/256],24:['А',(a,b)=>0.001*a*b],25:['г/с',(a,b)=>b*1.421+a/182],26:['°C',(a,b)=>b-a],27:['°',(a,b)=>Math.abs(b-128)*0.01*a],
- 33:['%',(a,b)=>a?100*b/a:100*b],35:['л/год',(a,b)=>0.01*a*b],36:['км',(a,b)=>a*2560+b*10],39:['мг/хід',(a,b)=>a*b/256],
+ 34:['',(a,b)=>(b-128)*0.01*a],33:['%',(a,b)=>a?100*b/a:100*b],35:['л/год',(a,b)=>0.01*a*b],36:['км',(a,b)=>a*2560+b*10],39:['мг/хід',(a,b)=>a*b/256],
  49:['мг/хід',(a,b)=>a*b/40],51:['мг/хід',(a,b)=>a*(b-128)/255],64:['Ом',(a,b)=>a+b]};
 function decode(t,a,b){
   const raw=`тип ${t}: ${a}, ${b}`;
@@ -265,21 +270,33 @@ async function live(){
   });
   status('Зупинено');
 }
+const LABELS={1:['Оберти','Подача палива','Поле 3 (тривалість)','Охолодна рідина'],
+ 4:['Оберти','Початок впорскування','Тривалість впорскування','Синхронізація розподвала'],
+ 13:['Корекція, циліндр 1','Корекція, циліндр 2','Корекція, циліндр 3','Корекція, циліндр 4']};
 async function check(){
-  const last={};
-  await withModule(current.dest,async ch=>{
-    while(!stop){
-      const items=[];
-      for(const g of [1,4,13]){
-        if(stop)break;
-        try{const v=parseGroup(await ch.kwp([0x21,g]));
-          items.push(...v.map((x,i)=>({...x,label:`Група ${g}, поле ${i+1}`})));
-          if(!last[g]||Date.now()-last[g]>3000){last[g]=Date.now();note(`${current.name} група ${g}: `+v.map(x=>x.v+' '+x.u+' ['+x.raw+']').join(' | '))}
-        }catch(e){if(!e.nrc)throw e;items.push({label:'Група '+g,v:'немає',u:''})}
-      }
-      cards($('vals'),items);status('Перевірка двигуна: групи 1, 4, 13. «Стоп» — зупинити.','ok');
+  const last={}, shown={};
+  let fails=0;
+  while(!stop){
+    try{
+      await withModule(current.dest,async ch=>{
+        while(!stop){
+          for(const g of [1,4,13]){
+            if(stop)break;
+            let v;
+            try{v=parseGroup(await ch.kwp([0x21,g])).slice(0,4)}
+            catch(e){if(!e.nrc)throw e;shown[g]=[{label:'Група '+g,v:'немає',u:''}];continue}
+            if(g===4)for(const i of [2,3])if(v[i]&&v[i].raw.startsWith('тип 34:'))v[i].u='°';
+            shown[g]=v.map((x,i)=>({...x,label:LABELS[g][i]}));fails=0;
+            if(!last[g]||Date.now()-last[g]>3000){last[g]=Date.now();note(`${current.name} група ${g}: `+v.map(x=>x.v+' '+x.u+' ['+x.raw+']').join(' | '))}
+            cards($('vals'),[1,4,13].flatMap(n=>shown[n]||[]));status('Перевірка двигуна триває. «Стоп» — зупинити.','ok');
+          }
+        }
+      });
+    }catch(e){
+      if(!link||e.nrc||++fails>4)throw e;
+      log('! '+e.message+' — перепідключаю блок');status('Зв’язок із блоком перервався, відновлюю…');await sleep(500);
     }
-  });
+  }
   status('Зупинено. Натисніть «Зберегти звіт».','ok');
 }
 async function allGroups(){
@@ -357,7 +374,7 @@ if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceW
 
 /* ---------- симулятор адаптера й авто (демо) ---------- */
 function demoLink(out){
-  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0,expired=false,st=200,late=[];
+  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0,expired=false,st=200,late=[],n=0,wait=0;
   const mods={1:'DEMO ENGINE',3:'DEMO ABS',0x1F:'DEMO GATEWAY'};
   const line=(id,d)=>hex(id,3)+d.map(x=>hex(x)).join('');
   const str=s=>[...s].map(c=>c.charCodeAt(0));
@@ -367,7 +384,7 @@ function demoLink(out){
     if(q[0]===0x1A)return[0x5A,0x9B,...str(mods[dest])];
     if(q[0]===0x18)return dest===1?[0x58,2,0x41,0x2B,0x23,0x02,0x14,0x23]:[0x58,0];
     if(q[0]===0x14)return[0x54,0xFF,0x00];
-    if(q[0]===0x21)return q[1]<=4?[0x61,q[1],1,40,100+t%10, 5,10,190, 6,100,138, 18,250,100]:[0x7F,0x21,0x31];
+    if(q[0]===0x21)return q[1]<=4||q[1]===13?[0x61,q[1],1,40,100+t%10, 5,10,190, 6,100,138, 18,250,100]:[0x7F,0x21,0x31];
     return[0x7F,q[0],0x11];
   }
   // кадри відповіді; блок з 3 кадрів, далі чекає ACK
@@ -400,6 +417,8 @@ function demoLink(out){
     }
     if(sh===0x200){dest=b[0];txSeq=0;queue=[];acc=[];late=[];expired=!count;const ok=line(0x200+dest,[0,0xD0,0,3,0x40,7,1]);return mods[dest]?(count?[ok]:Array(11).fill(ok)):['NO DATA']}
     if(expired)return['NO DATA'];
+    if(b[0]===0xA1){wait=0;return['NO DATA']}
+    if(wait&&++wait>6){expired=true;return[line(0x300,[0xA8])]}
     if(b[0]===0xA3&&late.length){queue=late;late=[];return[line(0x300,[0xA1,0x0F,0x8A,0xFF,0x4A,0xFF]),...burst()]}
     if(b[0]===0xA0||b[0]===0xA3)return[line(0x300,[0xA1,0x0F,0x8A,0xFF,0x4A,0xFF])];
     if(b[0]===0xA8)return[line(0x300,[0xA8])];
@@ -412,7 +431,9 @@ function demoLink(out){
     queue=[...early,...pack(answer(q))];
     if(q[0]===0x1A&&dest===3)queue.push(...pack([0x5A,0x9B,...str('EXTRA PART')]));
     if(q[0]===0x1A&&dest===0x1F)late=pack([0x5A]);
-    return deadline([line(0x300,[0xB0|((b[0]+1)&15)]),...burst()],count);
+    const out=deadline([line(0x300,[0xB0|((b[0]+1)&15)]),...burst()],count);
+    if(!wait&&++n%5===0){wait=1;out.push(line(0x300,[0xA3]))}
+    return out;
   }
   return{write:async s=>{const r=run(s.trim());setTimeout(()=>out(r.join('\r')+'\r\r>'),3)}};
 }
