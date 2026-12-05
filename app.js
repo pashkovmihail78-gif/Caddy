@@ -3,7 +3,7 @@ const $=id=>document.getElementById(id);
 const hex=(n,w=2)=>n.toString(16).toUpperCase().padStart(w,'0');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const logLines=[], report=[];
-function log(s){logLines.push(s);if(logLines.length>3000)logLines.shift();const p=$('log');p.textContent=logLines.slice(-150).join('\n');p.scrollTop=p.scrollHeight}
+function log(s){logLines.push((performance.now()/1000).toFixed(3)+' '+s);if(logLines.length>3000)logLines.shift();const p=$('log');p.textContent=logLines.slice(-150).join('\n');p.scrollTop=p.scrollHeight}
 function status(s,c=''){$('status').textContent=s;$('status').className=c}
 
 /* ---------- транспорт ---------- */
@@ -67,12 +67,12 @@ let mode='';
 async function modeTp(){
   if(mode==='tp')return;
   mode='';
-  for(const c of ['ATPBC001','ATSPB','ATH1','ATS0','ATCAF0','ATCFC0','ATAT0','ATST32','ATAL'])await at(c);
+  for(const c of ['ATPBC001','ATSPB','ATH1','ATS0','ATCAF0','ATCFC0','ATAT0','ATST0F','ATAL'])await at(c);
   mode='tp';
 }
 async function modeObd(){
   if(mode==='obd')return;
-  for(const c of ['ATD','ATE0','ATL0','ATSP6','ATH0','ATS0','ATCAF1','ATCFC1','ATAT1'])await at(c);
+  for(const c of ['ATD','ATE0','ATL0','ATSP6','ATH0','ATS0','ATCAF1','ATCFC1','ATAT1','ATSTFF','ATSH7DF','ATCRA7E8'])await at(c);
   mode='obd';
 }
 // рядки "IIIDDDD..." -> байти кадрів
@@ -108,7 +108,8 @@ class Channel{
     let got=[];
     for(let i=0;i<payload.length;i+=7){
       const last=i+7>=payload.length;
-      got=await send([(last?0x10:0x20)|this.tx,...payload.slice(i,i+7)]);
+      // 10 89: чекаємо рівно ACK і один кадр відповіді
+      got=await send([(last?0x10:0x20)|this.tx,...payload.slice(i,i+7)],data[0]===0x10?2:0);
       this.tx=(this.tx+1)&15;
     }
     let buf=[], need=null, idle=0;
@@ -308,7 +309,7 @@ if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceW
 
 /* ---------- симулятор адаптера й авто (демо) ---------- */
 function demoLink(out){
-  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0,expired=false;
+  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0,expired=false,st=200;
   const mods={1:'DEMO ENGINE',3:'DEMO ABS',0x1F:'DEMO GATEWAY'};
   const line=(id,d)=>hex(id,3)+d.map(x=>hex(x)).join('');
   const str=s=>[...s].map(c=>c.charCodeAt(0));
@@ -325,10 +326,18 @@ function demoLink(out){
   function pack(msg){const p=[0,msg.length,...msg],fr=[];for(let i=0,n=0;i<p.length;i+=7,n++){
     const last=i+7>=p.length,op=last?1:(n%3===2?0:2);fr.push([(op<<4)|txSeq,...p.slice(i,i+7)]);txSeq=(txSeq+1)&15}return fr}
   function burst(){const o=[];while(queue.length){const f=queue.shift();o.push(line(0x300,f));if((f[0]>>4)<2)break}return o}
+  // як на авто: якщо адаптер мовчить довше 100 мс, блок повторює кадр і закриває канал
+  function deadline(o,count){
+    if(count)return o.slice(0,+('0x'+count));
+    const l=o[o.length-1];
+    if(st<100||!l||'01'.indexOf(l[3])<0)return o;
+    expired=true;return[...o,l,l,line(0x300,[0xA8])];
+  }
   let acc=[];
   function run(c){
     if(c.startsWith('AT')){
       if(c==='ATZ'){obdMode=false;return['ELM327 v1.5 DEMO']}
+      if(c.startsWith('ATST'))st=parseInt(c.slice(4),16)*4;
       if(c==='ATI')return['ELM327 v1.5 DEMO'];if(c==='ATRV')return['12.4V'];
       if(c.startsWith('ATSH'))sh=parseInt(c.slice(4),16);
       if(c==='ATSP6')obdMode=true;if(c==='ATSPB')obdMode=false;
@@ -345,11 +354,11 @@ function demoLink(out){
     if(expired)return['NO DATA'];
     if(b[0]===0xA0||b[0]===0xA3)return[line(0x300,[0xA1,0x0F,0x8A,0xFF,0x4A,0xFF])];
     if(b[0]===0xA8)return[line(0x300,[0xA8])];
-    if((b[0]>>4)===0xB)return queue.length?burst():['NO DATA'];
+    if((b[0]>>4)===0xB)return queue.length?deadline(burst(),count):['NO DATA'];
     const op=b[0]>>4;acc.push(...b.slice(1));
     if(op!==1)return['NO DATA'];
     const q=acc.slice(2,2+acc[1]);acc=[];queue=pack(answer(q));
-    return[line(0x300,[0xB0|((b[0]+1)&15)]),...burst()];
+    return deadline([line(0x300,[0xB0|((b[0]+1)&15)]),...burst()],count);
   }
   return{write:async s=>{const r=run(s.trim());setTimeout(()=>out(r.join('\r')+'\r\r>'),3)}};
 }
