@@ -20,12 +20,15 @@ async function cmd(c,timeout=4000){
 }
 async function at(c){const r=await cmd(c);if(r.includes('?'))throw Error('Адаптер не підтримує команду «'+c+'». Потрібен якісніший ELM327/STN.');return r}
 
+let closeSerial=null;
 async function serialLink(){
   if(!navigator.serial)throw Error('Цей браузер не вміє Web Serial. Відкрийте в Chrome (свіжа версія).');
+  if(closeSerial){await closeSerial();closeSerial=null}
   const port=await navigator.serial.requestPort();
   await port.open({baudRate:+$('baud').value});
   const w=port.writable.getWriter(), rd=port.readable.getReader(), dec=new TextDecoder();
   (async()=>{try{for(;;){const{value,done}=await rd.read();if(done)break;onText(dec.decode(value))}}catch(e){log('! '+e.message)}link=null;status('Зв’язок з адаптером втрачено','bad')})();
+  closeSerial=async()=>{for(const f of [()=>rd.cancel(),()=>rd.releaseLock(),()=>w.abort(),()=>w.releaseLock(),()=>port.close()])try{await f()}catch(e){log('! '+e.message)}};
   return{write:s=>w.write(new TextEncoder().encode(s))};
 }
 async function bleLink(){
@@ -63,6 +66,7 @@ async function connect(factory){
 let mode='';
 async function modeTp(){
   if(mode==='tp')return;
+  mode='';
   for(const c of ['ATPBC001','ATSPB','ATH1','ATS0','ATCAF0','ATCFC0','ATAT0','ATST32','ATAL'])await at(c);
   mode='tp';
 }
@@ -73,7 +77,18 @@ async function modeObd(){
 }
 // рядки "IIIDDDD..." -> байти кадрів
 const frames=lines=>lines.filter(l=>/^[0-9A-F]{5,19}$/i.test(l)&&l.length%2===1).map(l=>l.slice(3).match(/../g).map(h=>parseInt(h,16)));
-const send=async bytes=>frames(await cmd(bytes.map(b=>hex(b)).join('')));
+// count: скільки кадрів чекати. Блок повторює відповідь на відкриття каналу, доки не отримає
+// параметри, тому без цієї цифри адаптер повертає керування запізно.
+let countOk=true;
+async function send(bytes,count){
+  const c=bytes.map(b=>hex(b)).join('');
+  if(count&&countOk){
+    const r=await cmd(c+count);
+    if(!r.includes('?'))return frames(r);
+    countOk=false;
+  }
+  return frames(await cmd(c));
+}
 
 /* ---------- VW TP 2.0 ---------- */
 class Channel{
@@ -81,10 +96,10 @@ class Channel{
   async open(){
     await modeTp();
     await at('ATSH200');await at('ATCRA'+hex(0x200+this.dest,3));
-    const r=(await send([this.dest,0xC0,0x00,0x10,0x00,0x03,0x01])).find(f=>f[1]===0xD0);
+    const r=(await send([this.dest,0xC0,0x00,0x10,0x00,0x03,0x01],1)).find(f=>f[1]===0xD0);
     if(!r)return false;
     await at('ATSH'+hex(r[4]|(r[5]<<8),3));await at('ATCRA'+hex(r[2]|(r[3]<<8),3));
-    const p=await send([0xA0,0x0F,0xBF,0xFF,0x32,0xFF]);
+    const p=await send([0xA0,0x0F,0xBF,0xFF,0x32,0xFF],1);
     if(!p.some(f=>f[0]===0xA1))throw Error('Блок не підтвердив параметри каналу');
     return true;
   }
@@ -182,6 +197,7 @@ async function scan(list){
   let found=0;
   for(const dest of list){
     if(stop)break;
+    if(!link)throw Error('Зв’язок з адаптером втрачено. Підключіться знову.');
     status(`Пошук блоків: 0x${hex(dest)}, знайдено ${found}`);
     const ch=new Channel(dest);
     try{
@@ -292,7 +308,7 @@ if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceW
 
 /* ---------- симулятор адаптера й авто (демо) ---------- */
 function demoLink(out){
-  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0;
+  let sh=0,dest=0,txSeq=0,queue=[],obdMode=false,t=0,expired=false;
   const mods={1:'DEMO ENGINE',3:'DEMO ABS',0x1F:'DEMO GATEWAY'};
   const line=(id,d)=>hex(id,3)+d.map(x=>hex(x)).join('');
   const str=s=>[...s].map(c=>c.charCodeAt(0));
@@ -318,13 +334,15 @@ function demoLink(out){
       if(c==='ATSP6')obdMode=true;if(c==='ATSPB')obdMode=false;
       return['OK'];
     }
+    const count=!obdMode&&c.length%2?c.slice(-1):'';if(count)c=c.slice(0,-1);
     const b=c.match(/../g).map(h=>parseInt(h,16));
     if(obdMode){
       if(c==='03')return['4301012B'];if(c==='04')return['44'];
       const v={'0C':[0x0D,0x20],'05':[0x7E],'0F':[0x3C],'0D':[0],'04':[0x30],'0B':[0x65],'10':[0x07,0xD0]}[c.slice(2)];
       return v?['41'+c.slice(2)+v.map(x=>hex(x)).join('')]:['NO DATA'];
     }
-    if(sh===0x200){dest=b[0];txSeq=0;queue=[];acc=[];return mods[dest]?[line(0x200+dest,[0,0xD0,0,3,0x40,7,1])]:['NO DATA']}
+    if(sh===0x200){dest=b[0];txSeq=0;queue=[];acc=[];expired=!count;const ok=line(0x200+dest,[0,0xD0,0,3,0x40,7,1]);return mods[dest]?(count?[ok]:Array(11).fill(ok)):['NO DATA']}
+    if(expired)return['NO DATA'];
     if(b[0]===0xA0||b[0]===0xA3)return[line(0x300,[0xA1,0x0F,0x8A,0xFF,0x4A,0xFF])];
     if(b[0]===0xA8)return[line(0x300,[0xA8])];
     if((b[0]>>4)===0xB)return queue.length?burst():['NO DATA'];
